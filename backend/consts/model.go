@@ -3,11 +3,11 @@ package consts
 type AutoModeDefaultModel string
 
 const (
-	AutoModeDefaultChatModel       AutoModeDefaultModel = "deepseek-v4-flash"
+	AutoModeDefaultChatModel       AutoModeDefaultModel = "pandawiki-llm"
 	AutoModeDefaultEmbeddingModel  AutoModeDefaultModel = "bge-m3"
 	AutoModeDefaultRerankModel     AutoModeDefaultModel = "bge-reranker-v2-m3"
-	AutoModeDefaultAnalysisModel   AutoModeDefaultModel = "qwen-flash"
-	AutoModeDefaultAnalysisVLModel AutoModeDefaultModel = "qwen3.7-plus"
+	AutoModeDefaultAnalysisModel   AutoModeDefaultModel = "pandawiki-llm"
+	AutoModeDefaultAnalysisVLModel AutoModeDefaultModel = "pandawiki-llm"
 )
 
 func GetAutoModeDefaultModel(modelType string) string {
