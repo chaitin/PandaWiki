@@ -15,7 +15,7 @@ import { useState, useEffect, forwardRef, useImperativeHandle } from 'react';
 
 // 默认百智云 Chat 模型列表
 const DEFAULT_BAIZHI_CLOUD_CHAT_MODELS: string[] = [
-  'qwen-flash',
+  'pandawiki-llm',
   'qwen3.5-flash',
   'deepseek-v4-flash',
   'deepseek-v4-pro',
