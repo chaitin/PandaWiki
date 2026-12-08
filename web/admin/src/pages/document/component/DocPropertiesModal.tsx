@@ -81,6 +81,7 @@ const DocPropertiesModal = ({
   onOk,
   isBatch = false,
 }: DocPropertiesModalProps) => {
+  const isFolder = !isBatch && data[0]?.type === DomainNodeType.NodeTypeFolder;
   const { kb_id, nav_id, license } = useAppSelector(state => state.config);
   const [loading, setLoading] = useState(false);
   const [summaryLoading, setSummaryLoading] = useState(false);
@@ -152,9 +153,7 @@ const DocPropertiesModal = ({
     Promise.all([
       patchApiV1NodePermissionEdit({
         kb_id: kb_id!,
-        ids: data
-          .filter(item => item.type === DomainNodeType.NodeTypeDocument)
-          .map(item => item.id!),
+        ids: data.map(item => item.id!),
         permissions: {
           answerable: values.answerable as ConstsNodeAccessPerm,
           visitable: values.visitable as ConstsNodeAccessPerm,
@@ -171,7 +170,7 @@ const DocPropertiesModal = ({
           : undefined,
       }),
 
-      !isBatch
+      !isBatch && !isFolder
         ? putApiV1NodeDetail({
             id: data[0].id!,
             name: values.name,
@@ -190,7 +189,16 @@ const DocPropertiesModal = ({
     return BUSINESS_VERSION_PERMISSION.includes(license.edition!);
   }, [license]);
 
-  const tree = filterEmptyFolders(convertToTree(data));
+  const tree = isBatch
+    ? convertToTree(data)
+    : filterEmptyFolders(convertToTree(data));
+
+  const batchFolderCount = data.filter(
+    item => item.type === DomainNodeType.NodeTypeFolder,
+  ).length;
+  const batchDocumentCount = data.filter(
+    item => item.type === DomainNodeType.NodeTypeDocument,
+  ).length;
 
   useEffect(() => {
     if (open && data) {
@@ -255,7 +263,7 @@ const DocPropertiesModal = ({
 
   return (
     <Modal
-      title={isBatch ? '批量设置权限' : '文档属性'}
+      title={isBatch ? '批量设置权限' : isFolder ? '文件夹权限' : '文档属性'}
       open={open}
       onCancel={() => {
         sseClientRef.current?.unsubscribe();
@@ -275,14 +283,22 @@ const DocPropertiesModal = ({
               component={'span'}
               sx={{ fontWeight: 700, color: 'primary.main', px: 0.5 }}
             >
-              {
-                data.filter(
-                  item => item.type === DomainNodeType.NodeTypeDocument,
-                ).length
-              }
+              {batchFolderCount}
+            </Box>
+            个文件夹、
+            <Box
+              component={'span'}
+              sx={{ fontWeight: 700, color: 'primary.main', px: 0.5 }}
+            >
+              {batchDocumentCount}
             </Box>
             个文档，设置权限
           </Box>
+          {batchFolderCount > 0 && (
+            <Box sx={{ fontSize: 13, mb: 1, color: 'text.tertiary' }}>
+              文件夹自身及其子文档的权限会一并更新。
+            </Box>
+          )}
           <Card
             sx={{
               p: 2,
@@ -302,17 +318,20 @@ const DocPropertiesModal = ({
       <Form labelWidth={100} gap={3}>
         {!isBatch && (
           <>
-            <FormItem label='文档名称' required>
+            <FormItem label={isFolder ? '文件夹名称' : '文档名称'} required>
               <Controller
                 name='name'
                 control={control}
-                rules={{ required: '文档名称不能为空' }}
+                rules={{
+                  required: `${isFolder ? '文件夹' : '文档'}名称不能为空`,
+                }}
                 render={({ field }) => (
                   <TextField
                     {...field}
                     fullWidth
                     error={!!errors.name}
                     helperText={errors.name?.message as string}
+                    disabled={isFolder}
                   />
                 )}
               />
@@ -489,7 +508,7 @@ const DocPropertiesModal = ({
           </FormItem>
         )}
 
-        {!isBatch && (
+        {!isBatch && !isFolder && (
           <FormItem label='内容摘要' sx={{ alignItems: 'flex-start' }}>
             <Controller
               name='summary'
