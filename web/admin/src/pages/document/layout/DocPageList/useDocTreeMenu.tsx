@@ -73,6 +73,13 @@ export function useDocTreeMenu(
             })),
           },
         );
+        if (!isEditing) {
+          menuItems.push({
+            label: '文件夹权限',
+            key: 'folder_properties',
+            onClick: () => handleProperties(item),
+          });
+        }
       }
 
       if (item.type === 2) {
