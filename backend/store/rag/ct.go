@@ -231,6 +231,26 @@ func (s *CTRAG) DeleteModel(ctx context.Context, model *domain.Model) error {
 	return nil
 }
 
+// GetDefaultEmbeddingModel 返回 RAG 实际使用的默认 embedding，不使用显示名称或非默认历史模型。
+func (s *CTRAG) GetDefaultEmbeddingModel(ctx context.Context) (*domain.Model, error) {
+	res, err := s.client.Models.List(ctx, &raglite.ListModelsRequest{ModelType: string(domain.ModelTypeEmbedding)})
+	if err != nil {
+		return nil, err
+	}
+	for _, model := range res.Models {
+		if model.ModelType == string(domain.ModelTypeEmbedding) && model.IsDefault {
+			return &domain.Model{
+				Model:      model.ModelName,
+				Provider:   domain.ModelProvider(model.Provider),
+				BaseURL:    model.Config.APIBase,
+				APIVersion: model.Config.APIVersion,
+				Type:       domain.ModelTypeEmbedding,
+			}, nil
+		}
+	}
+	return nil, nil
+}
+
 func (s *CTRAG) GetModelList(ctx context.Context) ([]*domain.Model, error) {
 	res, err := s.client.Models.List(ctx, &raglite.ListModelsRequest{})
 	if err != nil {

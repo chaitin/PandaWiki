@@ -55,6 +55,7 @@ type RAGService interface {
 	UpdateDocumentGroupIDs(ctx context.Context, datasetID string, docID string, groupIds []int) error
 	ListDocuments(ctx context.Context, datasetID string, documentIDs []string) ([]Document, error)
 
+	GetDefaultEmbeddingModel(ctx context.Context) (*domain.Model, error)
 	GetModelList(ctx context.Context) ([]*domain.Model, error)
 	AddModel(ctx context.Context, model *domain.Model) (string, error)
 	UpdateModel(ctx context.Context, model *domain.Model) error

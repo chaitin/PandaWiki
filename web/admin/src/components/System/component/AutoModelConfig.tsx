@@ -16,13 +16,12 @@ import { useState, useEffect, forwardRef, useImperativeHandle } from 'react';
 // 默认百智云 Chat 模型列表
 const DEFAULT_BAIZHI_CLOUD_CHAT_MODELS: string[] = [
   'pandawiki-llm',
-  'qwen3.5-flash',
-  'deepseek-v4-flash',
+  'deepseek-flash',
   'deepseek-v4-pro',
-  'qwen3.6-plus',
-  'minimax-m2.7',
-  'glm-5.1',
-  'kimi-k2.6',
+  'qwen3.8-flash',
+  'qwen4-max',
+  'glm-5.4',
+  'minimax-m4',
 ];
 
 const getDefaultChatModel = (chatModel: string) => {

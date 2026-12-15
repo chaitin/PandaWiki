@@ -3,6 +3,8 @@ package pg
 import (
 	"context"
 
+	"gorm.io/gorm"
+
 	"github.com/chaitin/panda-wiki/consts"
 	"github.com/chaitin/panda-wiki/domain"
 	"github.com/chaitin/panda-wiki/log"
@@ -32,5 +34,12 @@ func (r *SystemSettingRepo) GetSystemSetting(ctx context.Context, key consts.Sys
 }
 
 func (r *SystemSettingRepo) UpdateSystemSetting(ctx context.Context, key, value string) error {
-	return r.db.WithContext(ctx).Model(&domain.SystemSetting{}).Where("key = ?", key).Update("value", value).Error
+	result := r.db.WithContext(ctx).Model(&domain.SystemSetting{}).Where("key = ?", key).Update("value", value)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
 }

@@ -266,7 +266,7 @@ const ModelConfig = forwardRef<ModelConfigRef, ModelConfigProps>(
         if (isModeChanged || isEmbeddingModelChanged) {
           Modal.confirm({
             title: '确认操作',
-            content: '此操作会触发重新学习，请确认是否继续？',
+            content: '切换向量模型会导致触发全量重新学习',
             onOk: async () => {
               await performSave();
             },
@@ -430,7 +430,7 @@ const ModelConfig = forwardRef<ModelConfigRef, ModelConfigProps>(
                   label='手动配置'
                 />
               </RadioGroup>
-              {showSaveBtn && (
+              {showSaveBtn && tempMode === 'manual' && (
                 <Box
                   sx={{
                     fontSize: 12,
@@ -450,7 +450,7 @@ const ModelConfig = forwardRef<ModelConfigRef, ModelConfigProps>(
                   >
                     提示：
                   </Box>
-                  切换配置模式或修改向量模型会触发重新学习
+                  切换向量模型会触发文档全量重新学习
                 </Box>
               )}
             </Stack>

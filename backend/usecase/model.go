@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
+	"sync"
 
 	"github.com/cloudwego/eino/schema"
+	"github.com/google/uuid"
 
 	modelkitDomain "github.com/chaitin/ModelKit/v2/domain"
 	modelkit "github.com/chaitin/ModelKit/v2/usecase"
@@ -19,12 +22,29 @@ import (
 	"github.com/chaitin/panda-wiki/store/rag"
 )
 
+// 仅存储在系统设置中，不改变 mode-setting 接口。
+type storedModelSetting struct {
+	domain.ModelModeSetting
+	Rebuild *embeddingRebuild `json:"embedding_rebuild,omitempty"`
+}
+
+type embeddingRebuild struct {
+	RequestID     string `json:"request_id"`
+	DatasetsReady bool   `json:"datasets_ready"`
+}
+
 type ModelUsecase struct {
-	modelRepo         *pg.ModelRepository
-	logger            *log.Logger
-	config            *config.Config
-	nodeRepo          *pg.NodeRepository
-	ragRepo           *mq.RAGRepository
+	// 串行化同一 API 进程的配置写入，避免模式保存覆盖重建进度。
+	configMu  sync.Mutex
+	modelRepo *pg.ModelRepository
+	logger    *log.Logger
+	config    *config.Config
+	nodeRepo  interface {
+		TraverseNodesByCursor(context.Context, func(*domain.NodeRelease) error) error
+	}
+	ragRepo interface {
+		AsyncUpdateNodeReleaseVector(context.Context, []*domain.NodeReleaseVectorRequest) error
+	}
 	ragStore          rag.RAGService
 	kbRepo            *pg.KnowledgeBaseRepository
 	systemSettingRepo *pg.SystemSettingRepo
@@ -48,18 +68,14 @@ func NewModelUsecase(modelRepo *pg.ModelRepository, nodeRepo *pg.NodeRepository,
 }
 
 func (u *ModelUsecase) Create(ctx context.Context, model *domain.Model) error {
-	var updatedEmbeddingModel bool
-	if model.Type == domain.ModelTypeEmbedding {
-		updatedEmbeddingModel = true
-	}
+	u.configMu.Lock()
+	defer u.configMu.Unlock()
+
 	if err := u.modelRepo.Create(ctx, model); err != nil {
 		return err
 	}
-	// 模型更新成功后，如果更新嵌入模型，则触发记录更新
-	if updatedEmbeddingModel {
-		if _, err := u.updateModeSettingConfig(ctx, "", "", "", "", true); err != nil {
-			return err
-		}
+	if model.Type == domain.ModelTypeEmbedding {
+		return u.syncManualEmbeddingModel(ctx, model)
 	}
 	return nil
 }
@@ -68,8 +84,7 @@ func (u *ModelUsecase) GetList(ctx context.Context) ([]*domain.ModelListItem, er
 	return u.modelRepo.GetList(ctx)
 }
 
-// trigger upsert records after embedding model is updated or created
-func (u *ModelUsecase) TriggerUpsertRecords(ctx context.Context) error {
+func (u *ModelUsecase) replaceEmbeddingDatasets(ctx context.Context) error {
 	// update to new dataset
 	kbList, err := u.kbRepo.GetKnowledgeBaseList(ctx)
 	if err != nil {
@@ -87,8 +102,11 @@ func (u *ModelUsecase) TriggerUpsertRecords(ctx context.Context) error {
 			return fmt.Errorf("update knowledge base dataset id failed: %w", err)
 		}
 	}
-	// traverse all nodes
-	err = u.nodeRepo.TraverseNodesByCursor(ctx, func(nodeRelease *domain.NodeRelease) error {
+	return nil
+}
+
+func (u *ModelUsecase) publishEmbeddingRebuild(ctx context.Context, requestID string) error {
+	return u.nodeRepo.TraverseNodesByCursor(ctx, func(nodeRelease *domain.NodeRelease) error {
 		// async upsert vector content via mq
 		nodeContentVectorRequests := []*domain.NodeReleaseVectorRequest{
 			{
@@ -96,25 +114,18 @@ func (u *ModelUsecase) TriggerUpsertRecords(ctx context.Context) error {
 				NodeReleaseID: nodeRelease.ID,
 				Action:        "upsert",
 				// 切换 embedding 模型后全量重建，必须绕过幂等检查。
-				Force: true,
+				Force:     true,
+				RequestID: requestID,
 			},
 		}
-		if err := u.ragRepo.AsyncUpdateNodeReleaseVector(ctx, nodeContentVectorRequests); err != nil {
-			return err
-		}
-		return nil
+		return u.ragRepo.AsyncUpdateNodeReleaseVector(ctx, nodeContentVectorRequests)
 	})
-	if err != nil {
-		return err
-	}
-	return nil
 }
 
 func (u *ModelUsecase) Update(ctx context.Context, req *domain.UpdateModelReq) error {
-	var updatedEmbeddingModel bool
-	if req.Type == domain.ModelTypeEmbedding {
-		updatedEmbeddingModel = true
-	}
+	u.configMu.Lock()
+	defer u.configMu.Unlock()
+
 	if err := u.modelRepo.Update(ctx, req); err != nil {
 		return err
 	}
@@ -122,16 +133,74 @@ func (u *ModelUsecase) Update(ctx context.Context, req *domain.UpdateModelReq) e
 	if err != nil {
 		return err
 	}
-	if err := u.ragStore.UpsertModel(ctx, model); err != nil {
+	if model.Type == domain.ModelTypeEmbedding {
+		return u.syncManualEmbeddingModel(ctx, model)
+	}
+	return u.ragStore.UpsertModel(ctx, model)
+}
+
+// 自动模式下编辑手动 embedding 仅保存配置，应用手动模式时再同步。
+func (u *ModelUsecase) syncManualEmbeddingModel(ctx context.Context, model *domain.Model) error {
+	setting, err := u.GetModelModeSetting(ctx)
+	if err != nil {
 		return err
 	}
-	// 模型更新成功后，如果更新嵌入模型，则触发记录更新
-	if updatedEmbeddingModel {
-		if _, err := u.updateModeSettingConfig(ctx, "", "", "", "", true); err != nil {
+	if setting.Mode != consts.ModelSettingModeManual {
+		return nil
+	}
+	return u.syncEmbeddingModel(ctx, model)
+}
+
+// embedding 身份不包含凭据和对话参数；更换密钥不改变已有向量。
+func embeddingModelChanged(old, next *domain.Model) bool {
+	if old == nil {
+		// 首次配置没有旧向量空间需要重建。
+		return false
+	}
+	return old.Model != next.Model || old.Provider != next.Provider ||
+		strings.TrimRight(old.BaseURL, "/") != strings.TrimRight(next.BaseURL, "/") ||
+		old.APIVersion != next.APIVersion
+}
+
+func (u *ModelUsecase) syncEmbeddingModel(ctx context.Context, model *domain.Model) error {
+	old, err := u.ragStore.GetDefaultEmbeddingModel(ctx)
+	if err != nil {
+		return fmt.Errorf("get current embedding model: %w", err)
+	}
+	setting, err := u.loadModelSetting(ctx)
+	if err != nil {
+		return err
+	}
+	if embeddingModelChanged(old, model) {
+		// 先持久化，再修改远端。即使响应丢失，也能在下次保存时恢复。
+		setting.Rebuild = &embeddingRebuild{RequestID: uuid.NewString()}
+		if err := u.saveModelSetting(ctx, setting); err != nil {
 			return err
 		}
 	}
-	return nil
+	if err := u.ragStore.UpsertModel(ctx, model); err != nil {
+		return fmt.Errorf("sync embedding model: %w", err)
+	}
+	job := setting.Rebuild
+	if job == nil {
+		return nil
+	}
+	u.logger.Info("rebuilding embedding records", log.String("request_id", job.RequestID))
+	if !job.DatasetsReady {
+		if err := u.replaceEmbeddingDatasets(ctx); err != nil {
+			return err
+		}
+		job.DatasetsReady = true
+		if err := u.saveModelSetting(ctx, setting); err != nil {
+			return err
+		}
+	}
+	// 重试复用同一请求 ID，已完成的文档由消费者按请求去重。
+	if err := u.publishEmbeddingRebuild(ctx, job.RequestID); err != nil {
+		return fmt.Errorf("publish embedding rebuild: %w", err)
+	}
+	setting.Rebuild = nil
+	return u.saveModelSetting(ctx, setting)
 }
 
 func (u *ModelUsecase) GetChatModel(ctx context.Context) (*domain.Model, error) {
@@ -174,6 +243,9 @@ func (u *ModelUsecase) UpdateUsage(ctx context.Context, modelID string, usage *s
 }
 
 func (u *ModelUsecase) SwitchMode(ctx context.Context, req *domain.SwitchModeReq) error {
+	u.configMu.Lock()
+	defer u.configMu.Unlock()
+
 	switch consts.ModelSettingMode(req.Mode) {
 	case consts.ModelSettingModeAuto:
 		if req.AutoModeAPIKey == "" {
@@ -223,23 +295,12 @@ func (u *ModelUsecase) SwitchMode(ctx context.Context, req *domain.SwitchModeReq
 		return fmt.Errorf("invalid req mode: %s", req.Mode)
 	}
 
-	oldModelModeSetting, err := u.GetModelModeSetting(ctx)
+	modelModeSetting, err := u.updateModeSettingConfig(ctx, req.Mode, req.AutoModeAPIKey, req.AutoModeProvider, req.ChatModel)
 	if err != nil {
 		return err
 	}
 
-	var isResetEmbeddingUpdateFlag = true
-	// 只有切换手动模式时，重置isManualEmbeddingUpdated为false
-	if req.Mode == string(consts.ModelSettingModeManual) {
-		isResetEmbeddingUpdateFlag = false
-	}
-
-	modelModeSetting, err := u.updateModeSettingConfig(ctx, req.Mode, req.AutoModeAPIKey, req.AutoModeProvider, req.ChatModel, isResetEmbeddingUpdateFlag)
-	if err != nil {
-		return err
-	}
-
-	if err := u.updateRAGModelsByMode(ctx, req.Mode, modelModeSetting.AutoModeAPIKey, modelModeSetting.AutoModeProvider, oldModelModeSetting); err != nil {
+	if err := u.updateRAGModelsByMode(ctx, req.Mode, modelModeSetting.AutoModeAPIKey, modelModeSetting.AutoModeProvider); err != nil {
 		return err
 	}
 
@@ -247,18 +308,11 @@ func (u *ModelUsecase) SwitchMode(ctx context.Context, req *domain.SwitchModeReq
 }
 
 // updateModeSettingConfig 读取当前设置并更新，然后持久化
-func (u *ModelUsecase) updateModeSettingConfig(ctx context.Context, mode, apiKey string, provider domain.ModelProvider, chatModel string, isManualEmbeddingUpdated bool) (*domain.ModelModeSetting, error) {
-	// 读取当前设置
-	setting, err := u.systemSettingRepo.GetSystemSetting(ctx, consts.SystemSettingModelMode)
+func (u *ModelUsecase) updateModeSettingConfig(ctx context.Context, mode, apiKey string, provider domain.ModelProvider, chatModel string) (*domain.ModelModeSetting, error) {
+	config, err := u.loadModelSetting(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get current model setting: %w", err)
+		return nil, err
 	}
-
-	var config domain.ModelModeSetting
-	if err := json.Unmarshal(setting.Value, &config); err != nil {
-		return nil, fmt.Errorf("failed to parse current model setting: %w", err)
-	}
-
 	// 更新设置
 	if apiKey != "" {
 		config.AutoModeAPIKey = apiKey
@@ -273,50 +327,56 @@ func (u *ModelUsecase) updateModeSettingConfig(ctx context.Context, mode, apiKey
 		config.Mode = consts.ModelSettingMode(mode)
 	}
 
-	config.IsManualEmbeddingUpdated = isManualEmbeddingUpdated
+	config.IsManualEmbeddingUpdated = false
+	if err := u.saveModelSetting(ctx, config); err != nil {
+		return nil, err
+	}
+	return &config.ModelModeSetting, nil
+}
 
-	// 持久化设置
+func (u *ModelUsecase) saveModelSetting(ctx context.Context, config *storedModelSetting) error {
 	updatedValue, err := json.Marshal(config)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal updated model setting: %w", err)
+		return fmt.Errorf("failed to marshal updated model setting: %w", err)
 	}
 	if err := u.systemSettingRepo.UpdateSystemSetting(ctx, string(consts.SystemSettingModelMode), string(updatedValue)); err != nil {
-		return nil, fmt.Errorf("failed to update model setting: %w", err)
+		return fmt.Errorf("failed to update model setting: %w", err)
+	}
+	return nil
+}
+
+func (u *ModelUsecase) GetModelModeSetting(ctx context.Context) (domain.ModelModeSetting, error) {
+	config, err := u.loadModelSetting(ctx)
+	if err != nil {
+		return domain.ModelModeSetting{}, err
+	}
+	if config.Mode == "" {
+		return domain.ModelModeSetting{}, fmt.Errorf("model mode setting is invalid")
+	}
+	return config.ModelModeSetting, nil
+}
+
+func (u *ModelUsecase) loadModelSetting(ctx context.Context) (*storedModelSetting, error) {
+	setting, err := u.systemSettingRepo.GetSystemSetting(ctx, consts.SystemSettingModelMode)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get model mode setting: %w", err)
+	}
+	var config storedModelSetting
+	if err := json.Unmarshal(setting.Value, &config); err != nil {
+		return nil, fmt.Errorf("failed to parse model mode setting: %w", err)
 	}
 	return &config, nil
 }
 
-func (u *ModelUsecase) GetModelModeSetting(ctx context.Context) (domain.ModelModeSetting, error) {
-	setting, err := u.systemSettingRepo.GetSystemSetting(ctx, consts.SystemSettingModelMode)
-	if err != nil {
-		return domain.ModelModeSetting{}, fmt.Errorf("failed to get model mode setting: %w", err)
-	}
-	var config domain.ModelModeSetting
-	if err := json.Unmarshal(setting.Value, &config); err != nil {
-		return domain.ModelModeSetting{}, fmt.Errorf("failed to parse model mode setting: %w", err)
-	}
-	// 无效设置检查
-	if config == (domain.ModelModeSetting{}) || config.Mode == "" {
-		return domain.ModelModeSetting{}, fmt.Errorf("model mode setting is invalid")
-	}
-	return config, nil
-}
-
 // updateRAGModelsByMode 根据模式更新 RAG 模型
-func (u *ModelUsecase) updateRAGModelsByMode(ctx context.Context, mode, autoModeAPIKey string, autoModeProvider domain.ModelProvider, oldModelModeSetting domain.ModelModeSetting) error {
-	var isTriggerUpsertRecords = true
-
-	// 手动切换到手动模式, 根据IsManualEmbeddingUpdated字段决定
-	if oldModelModeSetting.Mode == consts.ModelSettingModeManual && mode == string(consts.ModelSettingModeManual) {
-		isTriggerUpsertRecords = oldModelModeSetting.IsManualEmbeddingUpdated
-	}
-
+func (u *ModelUsecase) updateRAGModelsByMode(ctx context.Context, mode, autoModeAPIKey string, autoModeProvider domain.ModelProvider) error {
+	// 先同步其他模型，避免其他模型失败时已经开始重建。
 	ragModelTypes := []domain.ModelType{
-		domain.ModelTypeEmbedding,
 		domain.ModelTypeRerank,
 		domain.ModelTypeAnalysis,
 		domain.ModelTypeAnalysisVL,
 		domain.ModelTypeChat,
+		domain.ModelTypeEmbedding,
 	}
 
 	for _, modelType := range ragModelTypes {
@@ -347,6 +407,13 @@ func (u *ModelUsecase) updateRAGModelsByMode(ctx context.Context, mode, autoMode
 			}
 		}
 
+		// embedding 单独比较当前生效配置，模式变化本身不触发重建。
+		if model != nil && model.Type == domain.ModelTypeEmbedding {
+			if err := u.syncEmbeddingModel(ctx, model); err != nil {
+				return err
+			}
+			continue
+		}
 		// 更新RAG存储中的模型
 		if model != nil {
 			// rag store中更新失败不影响其他模型更新
@@ -358,11 +425,6 @@ func (u *ModelUsecase) updateRAGModelsByMode(ctx context.Context, mode, autoMode
 		}
 	}
 
-	// 触发记录更新
-	if isTriggerUpsertRecords {
-		u.logger.Info("embedding model updated, triggering upsert records")
-		return u.TriggerUpsertRecords(ctx)
-	}
 	return nil
 }
 
